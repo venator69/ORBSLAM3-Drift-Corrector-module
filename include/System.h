@@ -39,6 +39,7 @@
 #include "Viewer.h"
 #include "ImuTypes.h"
 #include "Settings.h"
+#include "DriftStabilizer.h"
 
 
 namespace ORB_SLAM3
@@ -167,8 +168,8 @@ public:
     // See format details at: http://www.cvlibs.net/datasets/kitti/eval_odometry.php
     void SaveTrajectoryKITTI(const string &filename);
 
-    // TODO: Save/Load functions
-    // SaveMap(const string &filename);
+    // Save/Load functions
+    bool SaveMap(const string &filename);
     // LoadMap(const string &filename);
 
     // Information from most recent processed frame
@@ -176,6 +177,14 @@ public:
     int GetTrackingState();
     std::vector<MapPoint*> GetTrackedMapPoints();
     std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
+    std::vector<cv::KeyPoint> GetTrackedKeyPoints();
+    cv::Mat GetCurrentFrame();
+    Sophus::SE3f GetCamTwc();
+    Sophus::SE3f GetImuTwb();
+    Eigen::Vector3f GetImuVwb();
+    bool isImuPreintegrated();
+    std::vector<MapPoint*> GetAllMapPoints();
+    std::vector<Sophus::SE3f> GetAllKeyframePoses();
 
     // For debugging
     double GetTimeFromIMUInit();
@@ -186,6 +195,9 @@ public:
 
     float GetImageScale();
 
+    void ConfigureDriftStabilizer(const DriftStabilizerOptions& options);
+    DriftStabilizerOptions GetDriftStabilizerOptions() const;
+
 #ifdef REGISTER_TIMES
     void InsertRectTime(double& time);
     void InsertResizeTime(double& time);
@@ -194,7 +206,7 @@ public:
 
 private:
 
-    void SaveAtlas(int type);
+    bool SaveAtlas(int type);
     bool LoadAtlas(int type);
 
     string CalculateCheckSum(string filename, int type);
@@ -253,6 +265,7 @@ private:
     int mTrackingState;
     std::vector<MapPoint*> mTrackedMapPoints;
     std::vector<cv::KeyPoint> mTrackedKeyPointsUn;
+    std::vector<cv::KeyPoint> mTrackedKeyPoints;
     std::mutex mMutexState;
 
     //
@@ -262,6 +275,7 @@ private:
     string mStrVocabularyFilePath;
 
     Settings* settings_;
+    DriftStabilizerOptions mDriftStabilizerOptions;
 };
 
 }// namespace ORB_SLAM

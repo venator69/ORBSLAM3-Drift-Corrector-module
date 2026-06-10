@@ -95,6 +95,8 @@ public:
     unsigned int mnKFs;
     double mFirstTs;
     int mnMatchesInliers;
+    void SetTrackingRiskScore(float risk);
+    float GetTrackingRiskScore() const;
 
     // For debugging (erase in normal mode)
     int mInitFr;
@@ -194,6 +196,8 @@ protected:
 
     //DEBUG
     ofstream f_lm;
+    float mTrackingRiskScore = 0.0f;
+    mutable std::mutex mMutexRisk;
 
     };
 

@@ -61,6 +61,18 @@ void LocalMapping::SetTracker(Tracking *pTracker)
     mpTracker=pTracker;
 }
 
+void LocalMapping::SetTrackingRiskScore(float risk)
+{
+    std::lock_guard<std::mutex> lock(mMutexRisk);
+    mTrackingRiskScore = risk;
+}
+
+float LocalMapping::GetTrackingRiskScore() const
+{
+    std::lock_guard<std::mutex> lock(mMutexRisk);
+    return mTrackingRiskScore;
+}
+
 void LocalMapping::Run()
 {
     mbFinished = false;
@@ -145,7 +157,10 @@ void LocalMapping::Run()
                             }
                         }
 
+                        const float risk = GetTrackingRiskScore();
                         bool bLarge = ((mpTracker->GetMatchesInliers()>75)&&mbMonocular)||((mpTracker->GetMatchesInliers()>100)&&!mbMonocular);
+                        if(risk > 0.7f)
+                            bLarge = true;
                         Optimizer::LocalInertialBA(mpCurrentKeyFrame, &mbAbortBA, mpCurrentKeyFrame->GetMap(),num_FixedKF_BA,num_OptKF_BA,num_MPs_BA,num_edges_BA, bLarge, !mpCurrentKeyFrame->GetMap()->GetIniertialBA2());
                         b_doneLBA = true;
                     }
@@ -1247,7 +1262,9 @@ void LocalMapping::InitializeIMU(float priorG, float priorA, bool bFIBA)
         const float nv = v.norm();
         const float cosg = gI.dot(dirG);
         const float ang = acos(cosg);
-        Eigen::Vector3f vzg = v*ang/nv;
+        Eigen::Vector3f vzg(0.0f, 0.0f, 0.0f);// = v*ang/nv;
+        if (nv!=0 && !isnan(cosg) && !isnan(ang))
+            vzg = v*ang/nv;
         Rwg = Sophus::SO3f::exp(vzg).matrix();
         mRwg = Rwg.cast<double>();
         mTinit = mpCurrentKeyFrame->mTimeStamp-mFirstTs;

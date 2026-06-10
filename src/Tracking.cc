@@ -33,13 +33,14 @@
 
 #include <mutex>
 #include <chrono>
-
+#include <fstream>
+#include <cmath>
+#include <string>
+#include <Eigen/Geometry>
 
 using namespace std;
-
 namespace ORB_SLAM3
 {
-
 
 Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer, MapDrawer *pMapDrawer, Atlas *pAtlas, KeyFrameDatabase* pKFDB, const string &strSettingPath, const int sensor, Settings* settings, const string &_nameSeq):
     mState(NO_IMAGES_YET), mSensor(sensor), mTrackedFr(0), mbStep(false),
@@ -47,7 +48,10 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
     mbReadyToInitializate(false), mpSystem(pSys), mpViewer(NULL), bStepByStep(false),
     mpFrameDrawer(pFrameDrawer), mpMapDrawer(pMapDrawer), mpAtlas(pAtlas), mnLastRelocFrameId(0), time_recently_lost(5.0),
     mnInitialFrameId(0), mbCreatedMap(false), mnFirstFrameId(0), mpCamera2(nullptr), mpLastKeyFrame(static_cast<KeyFrame*>(NULL))
-{
+{   
+
+    mDriftStabilizerOptions = DriftStabilizerOptions();
+    mpDriftStabilizerRuntime = nullptr;
     // Load camera parameters from settings file
     if(settings){
         newParameterLoader(settings);
@@ -92,6 +96,42 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
 
             }
         }
+    }
+    
+    // Obtain the angles which will be used to rotate the world frame
+    Tc0w = Sophus::SE3f();
+    if (sensor==System::MONOCULAR)
+    {
+        float dWorldRPY[3] = {};
+
+        string strAngleNames[3] = {"roll", "pitch", "yaw"};
+
+        cv::FileStorage fSettings(strSettingPath, cv::FileStorage::READ);
+
+        std::cout << "Rotate world frame by (rad): ";
+        for (int i = 0; i < 3; i++)
+        {
+            cv::FileNode node = fSettings["WorldRPY." + strAngleNames[i]];
+            if(!node.empty() && node.isReal())
+            {
+                dWorldRPY[i] = node.real();
+            }
+            else
+            {
+                dWorldRPY[i] = 0;
+            }
+            std::cout << strAngleNames[i] << " " << dWorldRPY[i] << " "; 
+        }
+        std::cout << endl;
+        
+        Eigen::AngleAxisf AngleR(dWorldRPY[0], Eigen::Vector3f::UnitX());
+        Eigen::AngleAxisf AngleP(dWorldRPY[1], Eigen::Vector3f::UnitY());
+        Eigen::AngleAxisf AngleY(dWorldRPY[2], Eigen::Vector3f::UnitZ());
+        Eigen::Quaternionf qRPY = AngleR * AngleP * AngleY;
+        Eigen::Matrix3f RotRPY = qRPY.matrix();
+        Tc0w = Sophus::SE3f(RotRPY, Eigen::Vector3f::Zero());
+        // std::cout << "Tc0w pos is " << Tc0w.translation()<< endl;
+        // std::cout << "Tc0w rot is " << Tc0w.rotationMatrix() << endl;
     }
 
     initID = 0; lastID = 0;
@@ -258,6 +298,22 @@ void Tracking::TrackStats2File()
     }
 
     f.close();
+}
+
+void Tracking::PublishTrackingState()
+{
+    std_msgs::msg::String msg;
+
+    switch(mState)
+    {
+        case OK: msg.data = "OK"; break;
+        case LOST: msg.data = "LOST"; break;
+        case NOT_INITIALIZED: msg.data = "INIT"; break;
+        case NO_IMAGES_YET: msg.data = "NO_IMAGE"; break;
+        default: msg.data = "UNKNOWN";
+    }
+
+    tracking_pub_->publish(msg);
 }
 
 void Tracking::PrintTimeStats()
@@ -528,8 +584,7 @@ void Tracking::PrintTimeStats()
 
 Tracking::~Tracking()
 {
-    //f_track_stats.close();
-
+    mpDriftStabilizerRuntime.reset();
 }
 
 void Tracking::newParameterLoader(Settings *settings) {
@@ -1439,6 +1494,12 @@ void Tracking::SetViewer(Viewer *pViewer)
     mpViewer=pViewer;
 }
 
+void Tracking::ConfigureDriftStabilizer(const DriftStabilizerOptions& options)
+{
+    mDriftStabilizerOptions = options;
+    mpDriftStabilizerRuntime.reset(new DriftStabilizerRuntime(mDriftStabilizerOptions));
+}
+
 void Tracking::SetStepByStep(bool bSet)
 {
     bStepByStep = bSet;
@@ -1449,47 +1510,133 @@ bool Tracking::GetStepByStep()
     return bStepByStep;
 }
 
+RuntimeFeatureSnapshot Tracking::BuildRuntimeFeatureSnapshot(double tracking_time_ms) const
+{
+    RuntimeFeatureSnapshot feat;
+    feat.timestamp_s = mCurrentFrame.mTimeStamp;
+    feat.tracked_map_points = mCurrentFrame.N;
+    feat.inlier_matches = mnMatchesInliers;
+    feat.reprojection_error = ComputeReprojectionErrorEstimate();
+    feat.local_ba_residual = static_cast<float>(tracking_time_ms * 1e-3);
+    feat.velocity_magnitude = mVelocity.translation().norm() + mVelocity.so3().log().norm();
+    feat.imu_residual = (mCurrentFrame.mpImuPreintegratedFrame)
+                            ? mCurrentFrame.mpImuPreintegratedFrame->avgA.norm()
+                            : 0.0f;
+    feat.relocalization_event = IsRelocalizationEvent();
+    feat.tracking_confidence = ComputeTrackingConfidenceEstimate();
+    feat.keyframe_rate_hz = (mCurrentFrame.mTimeStamp > 0.0 && mpLastKeyFrame)
+                                ? static_cast<float>(1.0 / std::max(1e-3, mCurrentFrame.mTimeStamp - mpLastKeyFrame->mTimeStamp))
+                                : 0.0f;
+    feat.covisibility_degree = ComputeCovisibilityStatistic();
+    feat.tracking_state = static_cast<int>(mState);
+
+    if(mbHasLastPoseForDrift && mCurrentFrame.isSet())
+    {
+        const Sophus::SE3f delta = mCurrentFrame.GetPose() * mLastPoseForDrift.inverse();
+        feat.delta_translation = delta.translation();
+        feat.delta_rotation = delta.so3().log();
+    }
+    if(mCurrentFrame.mpImuPreintegratedFrame)
+    {
+        feat.accel_smoothness = mCurrentFrame.mpImuPreintegratedFrame->avgA;
+    }
+    return feat;
+}
+
+float Tracking::ComputeReprojectionErrorEstimate() const
+{
+    float acc = 0.0f;
+    int n = 0;
+    for(int i = 0; i < mCurrentFrame.N; ++i)
+    {
+        if(mCurrentFrame.mvpMapPoints[i] && !mCurrentFrame.mvbOutlier[i])
+        {
+            const float e = 1.0f - mCurrentFrame.mvpMapPoints[i]->GetFoundRatio();
+            acc += std::abs(e);
+            ++n;
+        }
+    }
+    return (n > 0) ? acc / static_cast<float>(n) : 1.0f;
+}
+
+float Tracking::ComputeTrackingConfidenceEstimate() const
+{
+    const float denom = std::max(1, mCurrentFrame.N);
+    const float inlier_ratio = static_cast<float>(mnMatchesInliers) / denom;
+    float state_bonus = 0.0f;
+    if(mState == OK) state_bonus = 0.3f;
+    else if(mState == RECENTLY_LOST) state_bonus = 0.1f;
+    return std::min(1.0f, std::max(0.0f, 0.7f * inlier_ratio + state_bonus));
+}
+
+float Tracking::ComputeCovisibilityStatistic() const
+{
+    if(!mpReferenceKF)
+        return 0.0f;
+    return static_cast<float>(mpReferenceKF->GetCovisiblesByWeight(50).size());
+}
+
+bool Tracking::IsRelocalizationEvent() const
+{
+    return mCurrentFrame.mnId == mnLastRelocFrameId;
+}
+
+void Tracking::ApplyPoseCorrectionAsSoftPrior(const Sophus::SE3f& correction)
+{
+    if(!mCurrentFrame.isSet())
+        return;
+    const Sophus::SE3f corrected = correction * mCurrentFrame.GetPose();
+    mCurrentFrame.SetPose(corrected);
+}
+
+void Tracking::ApplyPredictiveCorrectionIfEnabled(double tracking_time_ms)
+{
+    if(!mCurrentFrame.isSet())
+        return;
+
+    if(!mpDriftStabilizerRuntime)
+    {
+        mpDriftStabilizerRuntime.reset(new DriftStabilizerRuntime(mDriftStabilizerOptions));
+    }
+
+    RuntimeFeatureSnapshot feat = BuildRuntimeFeatureSnapshot(tracking_time_ms);
+    const bool loop_active = mpLoopClosing ? mpLoopClosing->isRunningGBA() : false;
+    DriftStabilizerResult res = mpDriftStabilizerRuntime->Process(feat, mCurrentFrame.GetPose(), loop_active);
+    mDriftRiskScore = res.risk_score;
+    mDriftPredictedError = res.predicted_drift_error;
+    mDriftAppliedGain = res.applied_gain;
+    if(mpLocalMapper)
+        mpLocalMapper->SetTrackingRiskScore(mDriftRiskScore);
+    if(res.correction_applied)
+    {
+        ApplyPoseCorrectionAsSoftPrior(res.correction);
+    }
+    mLastPoseForDrift = mCurrentFrame.GetPose();
+    mbHasLastPoseForDrift = true;
+}
+
 
 
 Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat &imRectRight, const double &timestamp, string filename)
 {
-    //cout << "GrabImageStereo" << endl;
-
     mImGray = imRectLeft;
     cv::Mat imGrayRight = imRectRight;
     mImRight = imRectRight;
 
-    if(mImGray.channels()==3)
-    {
-        //cout << "Image with 3 channels" << endl;
-        if(mbRGB)
-        {
+    // 1. START TOTAL TIMER HERE (Before Frame Creation)
+    auto t_total_start = std::chrono::steady_clock::now();
+
+    if(mImGray.channels()==3) {
+        if(mbRGB) {
             cvtColor(mImGray,mImGray,cv::COLOR_RGB2GRAY);
             cvtColor(imGrayRight,imGrayRight,cv::COLOR_RGB2GRAY);
-        }
-        else
-        {
+        } else {
             cvtColor(mImGray,mImGray,cv::COLOR_BGR2GRAY);
             cvtColor(imGrayRight,imGrayRight,cv::COLOR_BGR2GRAY);
         }
     }
-    else if(mImGray.channels()==4)
-    {
-        //cout << "Image with 4 channels" << endl;
-        if(mbRGB)
-        {
-            cvtColor(mImGray,mImGray,cv::COLOR_RGBA2GRAY);
-            cvtColor(imGrayRight,imGrayRight,cv::COLOR_RGBA2GRAY);
-        }
-        else
-        {
-            cvtColor(mImGray,mImGray,cv::COLOR_BGRA2GRAY);
-            cvtColor(imGrayRight,imGrayRight,cv::COLOR_BGRA2GRAY);
-        }
-    }
 
-    //cout << "Incoming frame creation" << endl;
-
+    // This part creates the frame and does ORB extraction
     if (mSensor == System::STEREO && !mpCamera2)
         mCurrentFrame = Frame(mImGray,imGrayRight,timestamp,mpORBextractorLeft,mpORBextractorRight,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera);
     else if(mSensor == System::STEREO && mpCamera2)
@@ -1499,19 +1646,27 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
     else if(mSensor == System::IMU_STEREO && mpCamera2)
         mCurrentFrame = Frame(mImGray,imGrayRight,timestamp,mpORBextractorLeft,mpORBextractorRight,mpORBVocabulary,mK,mDistCoef,mbf,mThDepth,mpCamera,mpCamera2,mTlr,&mLastFrame,*mpImuCalib);
 
-    //cout << "Incoming frame ended" << endl;
-
     mCurrentFrame.mNameFile = filename;
     mCurrentFrame.mnDataset = mnNumDataset;
 
+    // This performs Motion Model, Search Local Map, and Pose Optimization
+    Track();
+
+    // 2. STOP TOTAL TIMER HERE (After all tracking is done)
+    auto t_total_end = std::chrono::steady_clock::now();
+    double total_tracking_time_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_total_end - t_total_start).count();
+
+    // 3. LOG TO CSV AND STATISTICS
 #ifdef REGISTER_TIMES
+    // Record the actual total tracking time into your stats vector
+    vdTrackTotal_ms.push_back(total_tracking_time_ms);
+    
+    // We still keep sub-times for deeper analysis
     vdORBExtract_ms.push_back(mCurrentFrame.mTimeORB_Ext);
     vdStereoMatch_ms.push_back(mCurrentFrame.mTimeStereoMatch);
 #endif
 
-    //cout << "Tracking start" << endl;
-    Track();
-    //cout << "Tracking end" << endl;
+    ApplyPredictiveCorrectionIfEnabled(total_tracking_time_ms);
 
     return mCurrentFrame.GetPose();
 }
@@ -1557,9 +1712,13 @@ Sophus::SE3f Tracking::GrabImageRGBD(const cv::Mat &imRGB,const cv::Mat &imD, co
     vdORBExtract_ms.push_back(mCurrentFrame.mTimeORB_Ext);
 #endif
 
-    Track();
+  auto t_start = std::chrono::steady_clock::now();
+  Track();
+  auto t_end = std::chrono::steady_clock::now();
+  double tracking_time_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_end - t_start).count();
+  ApplyPredictiveCorrectionIfEnabled(tracking_time_ms);
 
-    return mCurrentFrame.GetPose();
+  return mCurrentFrame.GetPose();
 }
 
 
@@ -1609,7 +1768,11 @@ Sophus::SE3f Tracking::GrabImageMonocular(const cv::Mat &im, const double &times
 #endif
 
     lastID = mCurrentFrame.mnId;
+    auto t_start = std::chrono::steady_clock::now();
     Track();
+    auto t_end = std::chrono::steady_clock::now();
+    double tracking_time_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_end - t_start).count();
+    ApplyPredictiveCorrectionIfEnabled(tracking_time_ms);
 
     return mCurrentFrame.GetPose();
 }
@@ -1621,7 +1784,7 @@ void Tracking::GrabImuData(const IMU::Point &imuMeasurement)
     mlQueueImuData.push_back(imuMeasurement);
 }
 
-void Tracking::PreintegrateIMU()
+void Tracking::PreintegrateIMU() 
 {
 
     if(!mCurrentFrame.mpPrevFrame)
@@ -1938,7 +2101,6 @@ void Tracking::Track()
             // you explicitly activate the "only tracking" mode.
             if(mState==OK)
             {
-
                 // Local Mapping might have changed some MapPoints tracked in last frame
                 CheckReplacedInLastFrame();
 
@@ -1951,6 +2113,8 @@ void Tracking::Track()
                 {
                     Verbose::PrintMess("TRACK: Track with motion model", Verbose::VERBOSITY_DEBUG);
                     bOK = TrackWithMotionModel();
+                    if(bOK && !mbOnlyTracking)
+                        ApplyPredictiveCorrectionIfEnabled(0.0);
                     if(!bOK)
                         bOK = TrackReferenceKeyFrame();
                 }
@@ -2050,6 +2214,8 @@ void Tracking::Track()
                     if(mbVelocity)
                     {
                         bOK = TrackWithMotionModel();
+                        if(bOK && !mbOnlyTracking)
+                            ApplyPredictiveCorrectionIfEnabled(0.0);
                     }
                     else
                     {
@@ -2072,6 +2238,8 @@ void Tracking::Track()
                     if(mbVelocity)
                     {
                         bOKMM = TrackWithMotionModel();
+                        if(bOKMM && !mbOnlyTracking)
+                            ApplyPredictiveCorrectionIfEnabled(0.0);
                         vpMPsMM = mCurrentFrame.mvpMapPoints;
                         vbOutMM = mCurrentFrame.mvbOutlier;
                         TcwMM = mCurrentFrame.GetPose();
@@ -2299,7 +2467,6 @@ void Tracking::Track()
 
     if(mState==OK || mState==RECENTLY_LOST)
     {
-        // Store frame pose information to retrieve the complete camera trajectory afterwards.
         if(mCurrentFrame.isSet())
         {
             Sophus::SE3f Tcr_ = mCurrentFrame.GetPose() * mCurrentFrame.mpReferenceKF->GetPoseInverse();
@@ -2444,7 +2611,6 @@ void Tracking::StereoInitialization()
     }
 }
 
-
 void Tracking::MonocularInitialization()
 {
 
@@ -2453,7 +2619,6 @@ void Tracking::MonocularInitialization()
         // Set Reference Frame
         if(mCurrentFrame.mvKeys.size()>100)
         {
-
             mInitialFrame = Frame(mCurrentFrame);
             mLastFrame = Frame(mCurrentFrame);
             mvbPrevMatched.resize(mCurrentFrame.mvKeysUn.size());
@@ -2513,8 +2678,9 @@ void Tracking::MonocularInitialization()
             }
 
             // Set Frame Poses
-            mInitialFrame.SetPose(Sophus::SE3f());
-            mCurrentFrame.SetPose(Tcw);
+            // mInitialFrame.SetPose(Sophus::SE3f());
+            mInitialFrame.SetPose(Tc0w);
+            mCurrentFrame.SetPose(Tcw * Tc0w);
 
             CreateInitialMapMonocular();
         }
@@ -2548,6 +2714,9 @@ void Tracking::CreateInitialMapMonocular()
         //Create MapPoint.
         Eigen::Vector3f worldPos;
         worldPos << mvIniP3D[i].x, mvIniP3D[i].y, mvIniP3D[i].z;
+        Sophus::SE3f Tc0mp(Eigen::Matrix3f::Identity(), worldPos);
+        Sophus::SE3f Twmp = Tc0w.inverse() * Tc0mp;
+        worldPos = Twmp.translation();
         MapPoint* pMP = new MapPoint(worldPos,pKFcur,mpAtlas->GetCurrentMap());
 
         pKFini->AddMapPoint(pMP,i);
@@ -4083,6 +4252,26 @@ float Tracking::GetImageScale()
     return mImageScale;
 }
 
+Sophus::SE3f Tracking::GetCamTwc()
+{
+    return (mCurrentFrame.GetPose()).inverse();
+}
+
+Sophus::SE3f Tracking::GetImuTwb()
+{
+    return mCurrentFrame.GetImuPose();
+}
+
+Eigen::Vector3f Tracking::GetImuVwb()
+{
+    return mCurrentFrame.GetVelocity();
+}
+
+bool Tracking::isImuPreintegrated()
+{
+    return mCurrentFrame.mpImuPreintegrated;
+}
+
 #ifdef REGISTER_LOOP
 void Tracking::RequestStop()
 {
@@ -4124,3 +4313,4 @@ void Tracking::Release()
 #endif
 
 } //namespace ORB_SLAM
+

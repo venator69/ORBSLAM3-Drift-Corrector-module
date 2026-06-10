@@ -73,6 +73,7 @@ public:
         unique_lock<std::mutex> lock(mMutexGBA);
         return mbRunningGBA;
     }
+    bool IsOptimizationBusy() const;
     bool isFinishedGBA(){
         unique_lock<std::mutex> lock(mMutexGBA);
         return mbFinishedGBA;
@@ -223,7 +224,7 @@ protected:
     bool mbFixScale;
 
 
-    bool mnFullBAIdx;
+    int mnFullBAIdx;
 
 
 
@@ -239,6 +240,7 @@ protected:
 
     // To (de)activate LC
     bool mbActiveLC = true;
+    mutable std::mutex mMutexRuntimeState;
 
 #ifdef REGISTER_LOOP
     string mstrFolderLoop;

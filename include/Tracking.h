@@ -36,11 +36,13 @@
 #include "System.h"
 #include "ImuTypes.h"
 #include "Settings.h"
+#include "DriftStabilizer.h"
 
 #include "GeometricCamera.h"
 
 #include <mutex>
 #include <unordered_set>
+#include <memory>
 
 namespace ORB_SLAM3
 {
@@ -108,6 +110,11 @@ public:
 
     float GetImageScale();
 
+    Sophus::SE3f GetCamTwc();
+    Sophus::SE3f GetImuTwb();
+    Eigen::Vector3f GetImuVwb();
+    bool isImuPreintegrated();
+
 #ifdef REGISTER_LOOP
     void RequestStop();
     bool isStopped();
@@ -146,6 +153,7 @@ public:
     std::vector<cv::Point2f> mvbPrevMatched;
     std::vector<cv::Point3f> mvIniP3D;
     Frame mInitialFrame;
+    Sophus::SE3f Tc0w;
 
     // Lists used to recover the full camera trajectory at the end of the execution.
     // Basically we store the reference keyframe for each frame and its relative transformation
@@ -175,6 +183,7 @@ public:
     vector<MapPoint*> GetLocalMapMPS();
 
     bool mbWriteStats;
+    void ConfigureDriftStabilizer(const DriftStabilizerOptions& options);
 
 #ifdef REGISTER_TIMES
     void LocalMapStats2File();
@@ -331,6 +340,8 @@ protected:
     //Motion Model
     bool mbVelocity{false};
     Sophus::SE3f mVelocity;
+    Sophus::SE3f mLastPoseForDrift;
+    bool mbHasLastPoseForDrift = false;
 
     //Color order (true RGB, false BGR, ignored if grayscale)
     bool mbRGB;
@@ -356,6 +367,13 @@ protected:
     Sophus::SE3f mTlr;
 
     void newParameterLoader(Settings* settings);
+    RuntimeFeatureSnapshot BuildRuntimeFeatureSnapshot(double tracking_time_ms) const;
+    float ComputeReprojectionErrorEstimate() const;
+    float ComputeTrackingConfidenceEstimate() const;
+    float ComputeCovisibilityStatistic() const;
+    bool IsRelocalizationEvent() const;
+    void ApplyPredictiveCorrectionIfEnabled(double tracking_time_ms);
+    void ApplyPoseCorrectionAsSoftPrior(const Sophus::SE3f& correction);
 
 #ifdef REGISTER_LOOP
     bool Stop();
@@ -368,6 +386,11 @@ protected:
 
 public:
     cv::Mat mImRight;
+    DriftStabilizerOptions mDriftStabilizerOptions;
+    std::unique_ptr<DriftStabilizerRuntime> mpDriftStabilizerRuntime;
+    float mDriftRiskScore = 0.0f;
+    float mDriftPredictedError = 0.0f;
+    float mDriftAppliedGain = 0.0f;
 };
 
 } //namespace ORB_SLAM
